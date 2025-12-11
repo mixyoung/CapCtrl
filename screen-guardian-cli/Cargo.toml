@@ -1,0 +1,8 @@
+[package]
+name = "screen-guardian-cli"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+screen-guardian-core = { path = "../screen-guardian-core" }
+clap = { version = "4.4", features = ["derive"] }

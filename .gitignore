@@ -1,0 +1,16 @@
+# Rust build output
+/target/
+
+# VS Code
+.vscode/
+
+# Offline cache
+offline_dev_env_cache/
+
+# Logs and databases
+*.log
+*.db
+
+# OS generated
+.DS_Store
+Thumbs.db
