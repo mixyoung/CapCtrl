@@ -1,24 +1,119 @@
 //! ScreenGuardian 核心库
 //!
 //! 提供窗口枚举、防截屏设置、跨进程操作等功能
-//!
-//! # 主要功能
-//! - 枚举系统中的所有窗口 ([enumerate_windows])
-//! - 设置窗口的显示亲和性以防止截屏 ([set_window_display_affinity])
-//! - 获取窗口当前的显示亲和性 ([get_window_display_affinity])
 
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
+use std::sync::{Arc, Mutex};
+
+// 常量定义
+const MAX_PATH_LEN: usize = 260;
+const MAX_WINDOW_TEXT_LEN: usize = 256;
+const MAX_CLASS_NAME_LEN: usize = 256;
 use windows::Win32::Foundation::{HWND, BOOL, LPARAM, WIN32_ERROR};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowTextW, GetClassNameW, GetWindowThreadProcessId, 
-    SetWindowDisplayAffinity, GetWindowDisplayAffinity, WINDOW_DISPLAY_AFFINITY
+    SetWindowDisplayAffinity, GetWindowDisplayAffinity, WINDOW_DISPLAY_AFFINITY,
+    GetWindowTextLengthW
 };
 use windows::Win32::System::ProcessStatus::GetProcessImageFileNameW;
 
-/// 窗口信息数据结构
+/// 安全地获取窗口标题文本
 ///
-/// 包含一个窗口的所有相关信息，包括句柄、进程ID、可执行路径、窗口标题和类名等。
+/// # 参数
+/// * `hwnd` - 窗口句柄
+///
+/// # 返回值
+/// 成功时返回窗口标题，失败时返回默认标题
+fn get_window_text_safe(hwnd: HWND) -> String {
+    unsafe {
+        // 首先获取所需长度
+        let len = GetWindowTextLengthW(hwnd);
+        if len == 0 {
+            return "无标题".to_string();
+        }
+        
+        let buffer_size = len + 1; // +1 for null terminator
+        let mut buffer: Vec<u16> = vec![0; buffer_size as usize];
+        let actual_len = GetWindowTextW(hwnd, &mut buffer);
+        
+        if actual_len == 0 {
+            return "无标题".to_string();
+        }
+        
+        OsString::from_wide(&buffer[..actual_len as usize])
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+/// 安全地获取窗口类名
+///
+/// # 参数
+/// * `hwnd` - 窗口句柄
+///
+/// # 返回值
+/// 成功时返回窗口类名，失败时返回空字符串
+fn get_class_name_safe(hwnd: HWND) -> String {
+    unsafe {
+        // 使用动态缓冲区，先尝试合理大小
+        let mut buffer: Vec<u16> = vec![0; MAX_CLASS_NAME_LEN];
+        let len = GetClassNameW(hwnd, &mut buffer);
+        
+        if len == 0 {
+            return String::new();
+        }
+        
+        // 如果缓冲区可能不够大（返回的长度等于缓冲区大小-1），则增大缓冲区
+        if len as usize >= buffer.len() - 1 {
+            let larger_size = len + 1;
+            buffer.resize(larger_size as usize, 0);
+            let len2 = GetClassNameW(hwnd, &mut buffer);
+            if len2 == 0 {
+                return String::new();
+            }
+        }
+        
+        OsString::from_wide(&buffer[..len as usize])
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+/// 获取进程可执行文件路径
+///
+/// # 参数
+/// * `pid` - 进程ID
+///
+/// # 返回值
+/// 成功时返回进程的可执行文件路径，失败时返回错误信息
+fn get_process_path(pid: u32) -> Result<String, Box<dyn std::error::Error>> {
+    unsafe {
+        use windows::Win32::System::Threading::{OpenProcess, CloseHandle};
+        use windows::Win32::System::Diagnostics::Debug::PROCESS_QUERY_LIMITED_INFORMATION;
+        use windows::Win32::Foundation::FALSE;
+        const MAX_PATH: usize = MAX_PATH_LEN;
+        
+        let process_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if process_handle.is_invalid() {
+            return Err("无法打开进程".into());
+        }
+        
+        let mut buffer: Vec<u16> = vec![0; MAX_PATH];
+        let len = GetProcessImageFileNameW(process_handle, &mut buffer);
+        CloseHandle(process_handle);
+        
+        if len == 0 {
+            return Err("获取进程路径失败".into());
+        }
+        
+        Ok(OsString::from_wide(&buffer[..len as usize])
+            .to_string_lossy()
+            .into_owned())
+    }
+}
+
+/// 窗口信息数据结构
 #[derive(Debug, Clone)]
 pub struct WindowInfo {
     /// 窗口句柄 (HWND) 的值
@@ -67,33 +162,19 @@ impl WindowInfo {
     }
 }
 
-/// 枚举系统中的所有顶层窗口
-///
-/// 使用 Windows API [EnumWindows](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enumwindows)
-/// 函数遍历所有顶层窗口，并收集它们的信息。
-///
-/// # 返回值
-/// 成功时返回包含所有窗口信息的 Vector，失败时返回错误信息
-///
-/// # 示例
-/// ```
-/// match enumerate_windows() {
-///     Ok(windows) => {
-///         for window in windows {
-///             println!("窗口标题: {}", window.window_title);
-///         }
-///     }
-///     Err(e) => eprintln!("枚举窗口失败: {}", e),
-/// }
-/// ```
+/// 枚举系统窗口
 pub fn enumerate_windows() -> Result<Vec<WindowInfo>, Box<dyn std::error::Error>> {
-    let mut windows = Vec::new();
+    let windows = Arc::new(Mutex::new(Vec::new()));
+    let windows_ptr = Arc::into_raw(windows.clone()) as isize;
     
     let result = unsafe {
-        EnumWindows(Some(enum_windows_proc), LPARAM(&mut windows as *mut _ as isize))
+        EnumWindows(Some(enum_windows_proc), LPARAM(windows_ptr))
     };
     
-    // 检查枚举结果，如果失败则返回错误
+    // 恢复 Arc 并获取结果
+    let _ = unsafe { Arc::from_raw(windows_ptr as *const Mutex<Vec<WindowInfo>>) };
+    let windows = Arc::try_unwrap(windows).unwrap().into_inner().unwrap();
+    
     if let Err(e) = result {
         return Err(format!("枚举窗口失败: {}", WIN32_ERROR::from_error(&e).unwrap_or_default().0).into());
     }
@@ -108,73 +189,57 @@ pub fn enumerate_windows() -> Result<Vec<WindowInfo>, Box<dyn std::error::Error>
 ///
 /// # 参数
 /// * `hwnd` - 当前处理的窗口句柄
-/// * `lparam` - 传递给 EnumWindows 的自定义参数，在这里是指向 Vec<WindowInfo> 的指针
+/// * `lparam` - 传递给 EnumWindows 的自定义参数，在这里是指向 Arc<Mutex<Vec<WindowInfo>>> 的指针
 ///
 /// # 返回值
 /// 返回 TRUE 表示继续枚举，FALSE 表示停止枚举
 unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    // 将 lparam 转换回 Vec<WindowInfo> 的可变引用
-    let windows: &mut Vec<WindowInfo> = &mut *(lparam.0 as *mut Vec<WindowInfo>);
+    // 将 lparam 转换回 Arc<Mutex<Vec<WindowInfo>>> 的引用
+    let windows_ptr = lparam.0 as *const Mutex<Vec<WindowInfo>>;
+    let windows = &*windows_ptr;
     
-    // 获取窗口标题
-    let window_title_str = {
-        let mut buffer: Vec<u16> = vec![0; 256];
-        let len = GetWindowTextW(hwnd, &mut buffer);
-        // 如果获取到标题且长度大于0，则转换为字符串
-        if len > 0 {
-            OsString::from_wide(&buffer[..len as usize])
-                .to_string_lossy()
-                .into_owned()
-        } else {
-            // 否则使用默认标题
-            "无标题".to_string()
-        }
-    };
+    if let Ok(mut windows_guard) = windows.lock() {
+        let windows_ref = &mut *windows_guard;
     
-    // 获取窗口类名
-    let class_name_str = {
-        let mut buffer: Vec<u16> = vec![0; 256];
-        let len = GetClassNameW(hwnd, &mut buffer);
-        // 如果获取到类名且长度大于0，则转换为字符串
-        if len > 0 {
-            OsString::from_wide(&buffer[..len as usize])
-                .to_string_lossy()
-                .into_owned()
-        } else {
-            // 否则使用默认类名
-            "未知类名".to_string()
-        }
-    };
+    // 安全地获取窗口标题和类名
+    let window_title_str = get_window_text_safe(hwnd);
+    let class_name_str = get_class_name_safe(hwnd);
+    
+    // 对于没有类名的窗口，不添加到列表中
+    if class_name_str.is_empty() {
+        return BOOL::from(true);
+    }
+    
+    // 过滤掉常见的系统tooltip和辅助窗口以减少列表冗余
+    if class_name_str == "tooltips_class32" || 
+       class_name_str == "ForegroundStaging" ||
+       class_name_str.starts_with("Default IME") ||
+       class_name_str.starts_with("MSCTFIME UI") ||
+       class_name_str.starts_with("IME") {
+        return BOOL::from(true);
+    }
     
     // 获取窗口所属进程ID
     let mut pid = 0;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
     
     // 获取进程可执行文件路径
-    let executable_path_str = {
-        let mut buffer: Vec<u16> = vec![0; 256];
-        let len = GetProcessImageFileNameW(hwnd.into(), &mut buffer);
-        // 如果获取到路径且长度大于0，则转换为字符串
-        if len > 0 {
-            OsString::from_wide(&buffer[..len as usize])
-                .to_string_lossy()
-                .into_owned()
-        } else {
-            // 否则使用默认路径
-            "未知路径".to_string()
-        }
+    let executable_path_str = match get_process_path(pid) {
+        Ok(path) => path,
+        Err(_) => "未知路径".to_string(),
     };
     
-    // 只添加有标题或有类名的有效窗口
-    if !window_title_str.is_empty() || !class_name_str.is_empty() {
-        windows.push(WindowInfo::new(
-            hwnd.0,
-            pid,
-            executable_path_str,
-            window_title_str,
-            class_name_str,
-            false, // 默认未保护
-        ));
+        // 只添加有非空类名的有效窗口（标题为空时使用"无标题"）
+        if !class_name_str.is_empty() {
+            windows_ref.push(WindowInfo::new(
+                hwnd.0,
+                pid,
+                executable_path_str,
+                window_title_str,
+                class_name_str,
+                false, // 默认未保护
+            ));
+        }
     }
     
     // 继续枚举下一个窗口
@@ -220,11 +285,12 @@ pub fn set_window_display_affinity(
 /// # 返回值
 /// 成功时返回当前的显示亲和性值，失败时返回错误信息
 pub fn get_window_display_affinity(hwnd: isize) -> Result<u32, Box<dyn std::error::Error>> {
-    let mut affinity: WINDOW_DISPLAY_AFFINITY = WINDOW_DISPLAY_AFFINITY(0);
+    let mut affinity: u32 = 0;
     unsafe {
-        let result = GetWindowDisplayAffinity(HWND(hwnd), &mut affinity);
+        // 修复类型错误：需要传递原始指针而不是可变引用
+        let result = GetWindowDisplayAffinity(HWND(hwnd), &mut affinity as *mut u32);
         match result {
-            Ok(()) => Ok(affinity.0),
+            Ok(()) => Ok(affinity),
             Err(e) => Err(format!("获取窗口显示亲和性失败: {}", WIN32_ERROR::from_error(&e).unwrap_or_default().0).into()),
         }
     }

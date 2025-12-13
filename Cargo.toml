@@ -1,8 +1,8 @@
 [workspace]
 members = [
     "screen-guardian-core",
-    "screen-guardian-gui",
     "screen-guardian-cli",
+    "screen-guardian-tauri/src-tauri",
 ]
 resolver = "2"
 
