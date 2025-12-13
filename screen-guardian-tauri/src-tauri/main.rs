@@ -1,53 +1,42 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use screen_guardian_core::{enumerate_windows, set_window_display_affinity};
-use serde::{Deserialize, Serialize};
+use screen_guardian_core::{self, WindowInfo};
+use tauri::{Manager, AppHandle, RunEvent};
+use tauri::api::dialog::MessageDialogBuilder;
+use tauri::api::dialog::MessageDialogKind;
 
-#[derive(Serialize, Deserialize)]
-struct WindowInfo {
-    hwnd: isize,
-    pid: u32,
-    executable_path: String,
-    window_title: String,
-    class_name: String,
-    is_protected: bool,
+#[tauri::command]
+fn list_windows() -> Result<Vec<WindowInfo>, String> {
+    screen_guardian_core::enumerate_windows().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn enumerate_windows_command() -> Result<Vec<WindowInfo>, String> {
-    match enumerate_windows() {
-        Ok(windows) => {
-            let window_infos: Vec<WindowInfo> = windows
-                .into_iter()
-                .map(|w| WindowInfo {
-                    hwnd: w.hwnd,
-                    pid: w.pid,
-                    executable_path: w.executable_path,
-                    window_title: w.window_title,
-                    class_name: w.class_name,
-                    is_protected: w.is_protected,
-                })
-                .collect();
-            Ok(window_infos)
-        }
-        Err(e) => Err(format!("获取窗口列表失败: {}", e)),
-    }
-}
-
-#[tauri::command]
-fn set_window_display_affinity_command(hwnd: isize, affinity: u32) -> Result<(), String> {
-    match set_window_display_affinity(hwnd, affinity) {
-        Ok(_) => Ok(()),
-        Err(e) => Err(format!("设置窗口显示亲和性失败: {}", e)),
-    }
+fn set_protection(hwnd: isize, pid: u32, protect: bool) -> Result<(), String> {
+    let affinity = if protect { 1 } else { 0 };
+    screen_guardian_core::set_window_display_affinity_external(hwnd, pid, affinity)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 fn main() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
+        .setup(|app| {
+            let handle = app.handle().clone();
+            // Try to acquire privileges at startup
+            if let Err(e) = screen_guardian_core::init() {
+                let msg = format!("Failed to acquire necessary privileges: {}. Please try running as Administrator.", e);
+                MessageDialogBuilder::new("Privilege Warning", msg)
+                    .kind(MessageDialogKind::Warning)
+                    .show(|_| {});
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
-            enumerate_windows_command,
-            set_window_display_affinity_command
-        ])
+            list_windows,
+            set_protection
+        ]);
+
+    builder
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

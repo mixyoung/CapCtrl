@@ -2,6 +2,7 @@
 name = "screen-guardian-cli"
 version = "0.1.0"
 edition = "2021"
+build = "build.rs"
 
 [dependencies]
 screen-guardian-core = { path = "../screen-guardian-core" }

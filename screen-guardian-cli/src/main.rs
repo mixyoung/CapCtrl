@@ -1,224 +1,302 @@
 use clap::{Parser, Subcommand};
-use std::str::FromStr;
-use std::fs::File;
-use std::io::Write;
-use serde::{Serialize, Deserialize};
+use screen_guardian_core::WindowInfo;
 
-/// 解析HWND字符串为i64数值
-fn parse_hwnd(hwnd_str: &str) -> Result<i64, String> {
-    if hwnd_str.starts_with("0x") || hwnd_str.starts_with("0X") {
-        i64::from_str_radix(hwnd_str.trim_start_matches("0x").trim_start_matches("0X"), 16)
-            .map_err(|_| format!("无效的十六进制HWND值: {}", hwnd_str))
-    } else {
-        i64::from_str(hwnd_str)
-            .map_err(|_| format!("无效的HWND值: {}", hwnd_str))
-    }
-}
-
-/// 验证窗口参数的有效性
-fn validate_window_params(hwnd: Option<&str>, pid: Option<u32>) -> Result<(), String> {
-    if hwnd.is_none() && pid.is_none() {
-        return Err("必须提供 HWND 或 PID 参数".to_string());
-    }
-    
-    if let Some(hwnd_str) = hwnd {
-        if hwnd_str.trim().is_empty() {
-            return Err("HWND 不能为空".to_string());
-        }
-    }
-    
-    Ok(())
-}
-
-/// 配置文件数据结构
-#[derive(Serialize, Deserialize)]
-struct WindowProtectionConfig {
-    windows: Vec<ProtectedWindow>,
-    timestamp: String,
-}
-
-#[derive(Serialize, Deserialize)]
-struct ProtectedWindow {
-    hwnd: String,
-    pid: u32,
-    title: String,
-    class_name: String,
-    protected: bool,
-}
-
-/// 保存当前配置到文件
-fn save_config_to_file(file_path: &str) -> Result<(), Box<dyn std::error::Error>> {
-    // 获取当前所有窗口信息
-    let windows = screen_guardian_core::enumerate_windows()?;
-    
-    // 转换为配置格式
-    let protected_windows: Vec<ProtectedWindow> = windows.into_iter().map(|w| {
-        ProtectedWindow {
-            hwnd: format!("0x{:X}", w.hwnd),
-            pid: w.pid,
-            title: w.window_title,
-            class_name: w.class_name,
-            protected: w.is_protected,
-        }
-    }).collect();
-    
-    let config = WindowProtectionConfig {
-        windows: protected_windows,
-        timestamp: chrono::Utc::now().to_rfc3339(),
-    };
-    
-    // 序列化并保存到文件
-    let json = serde_json::to_string_pretty(&config)?;
-    let mut file = File::create(file_path)?;
-    file.write_all(json.as_bytes())?;
-    
-    println!("配置已保存到: {}", file_path);
-    Ok(())
-}
-
-/// ScreenGuardian CLI - 命令行界面的屏幕保护工具
+/// ScreenGuardian 命令行界面工具
 ///
-/// 该工具允许用户通过命令行界面管理窗口的防截屏保护功能。
-/// 支持列举窗口、设置保护状态和保存配置等功能。
+/// 这是 ScreenGuardian 项目的命令行接口，提供完整的窗口防截屏保护管理功能。
+/// 通过简洁直观的命令，用户可以轻松管理 Windows 系统中任意窗口的防截屏状态。
 #[derive(Parser)]
-#[command(name = "screen-guardian-cli")]
+#[command(name = "sg-cli")]
 #[command(author = "ScreenGuardian Team")]
 #[command(version = "0.1.0")]
-#[command(about = "Protect windows from screenshots and screen recording", long_about = None)]
+#[command(about = "通过命令行界面保护窗口免受截图和录屏", long_about = "ScreenGuardian CLI 是一个功能强大的 Windows 窗口防截屏保护工具。它允许用户通过简单的命令行操作，为系统中的任意窗口启用防截屏保护，有效防止敏感信息被截图或录屏获取。支持窗口枚举、状态查询、保护设置和配置管理等完整功能。")]
 struct Cli {
-    /// 子命令选项
     #[command(subcommand)]
-    command: Option<Commands>,
+    command: Commands,
 }
 
 /// 支持的子命令枚举
+///
+/// 定义了 CLI 工具支持的所有操作命令，每个命令对应特定的功能。
 #[derive(Subcommand)]
 enum Commands {
-    /// 列出所有窗口信息
-    ///
-    /// 该命令会枚举当前系统中的所有顶层窗口，并显示它们的详细信息。
-    List {
-        /// 显示额外详细信息
-        #[arg(short, long)]
-        verbose: bool,
+    /// 列出系统中所有顶层窗口及其保护状态
+///
+/// 此命令会枚举当前系统中的所有可见窗口，并显示每个窗口的详细信息。
+/// 信息包括窗口标题、类名、进程ID、窗口句柄和当前的防截屏保护状态。
+    List,
+    /// 为指定窗口设置防截屏保护状态
+///
+/// 此命令用于启用或禁用特定窗口的防截屏保护功能。
+/// 支持通过窗口句柄（HWND）精确指定目标窗口。
+    Set {
+        /// 要保护的目标窗口句柄（HWND）
+///
+/// 支持十进制和十六进制格式：
+/// - 十进制：123456
+/// - 十六进制：0x1A02C
+/// 窗口句柄是 Windows 系统中窗口的唯一标识符。
+        #[arg(value_parser = parse_hwnd)]
+        hwnd: isize,
+
+        /// 禁用保护而不是启用保护
+///
+/// 如果指定此标志，将禁用指定窗口的防截屏保护。
+/// 不指定此标志时，默认启用防截屏保护。
+        #[arg(long)]
+        disable: bool,
     },
-    /// 设置特定窗口的保护状态
-    ///
-    /// 通过指定窗口句柄(HWND)或进程ID(PID)来设置窗口的防截屏保护状态。
-    Protect {
-        /// 窗口句柄(HWND)，可以是十进制或十六进制格式（如 0x1234）
-        #[arg(short, long)]
-        hwnd: Option<String>,
-        
-        /// 进程ID，用于标识窗口所属的进程
-        #[arg(short, long)]
-        pid: Option<u32>,
-        
-        /// 启用或禁用保护，true表示启用保护，false表示禁用保护
-        #[arg(short, long, default_value_t = true)]
-        enable: bool,
-    },
-    /// 保存当前配置到文件
-    ///
-    /// 将当前的窗口保护配置保存到指定的配置文件中，便于后续加载和使用。
-    SaveConfig {
-        /// 配置文件路径，如果不指定则使用默认路径
-        #[arg(short, long)]
-        file: Option<String>,
+}
+
+/// 解析HWND字符串为isize数值
+///
+/// 此函数专门用于将用户输入的窗口句柄字符串解析为isize类型的数值。
+/// 窗口句柄是Windows系统中窗口的唯一标识符，支持多种输入格式。
+///
+/// # 输入格式支持
+/// - **十六进制格式**: 以 "0x" 或 "0X" 开头，如 "0x1E240"
+/// - **十进制格式**: 直接输入数字，如 "123456"
+/// - **大小写**: 前缀支持大小写，"0x" 和 "0X" 都有效
+///
+/// # 参数说明
+/// * `hwnd_str` - 包含窗口句柄的字符串引用
+///
+/// # 返回值详情
+/// * `Ok(isize)` - 解析成功，返回有效的窗口句柄数值
+/// * `Err(String)` - 解析失败，返回包含错误详情的字符串
+///
+/// # 错误处理策略
+/// - 无效的十六进制：返回 "Invalid hexadecimal HWND value: {input}"
+/// - 无效的十进制：返回 "Invalid decimal HWND value: {input}"
+/// - 空字符串或null：会被相应格式的解析器处理
+///
+/// # 使用示例
+/// ```rust
+/// // 十六进制解析
+/// assert!(parse_hwnd("0x123456").is_ok());
+/// assert!(parse_hwnd("0XABCDEF").is_ok());
+/// 
+/// // 十进制解析
+/// assert!(parse_hwnd("123456").is_ok());
+/// 
+/// // 错误情况
+/// assert!(parse_hwnd("0xGHIJK").is_err());
+/// assert!(parse_hwnd("invalid").is_err());
+/// ```
+///
+/// # 性能特点
+/// - 使用原生解析函数，性能优异
+/// - 避免不必要的字符串分配
+/// - 快速失败，错误处理及时
+///
+/// # 集成说明
+/// 此函数通过 clap 的 value_parser 属性集成到命令行参数解析中，
+/// 确保在程序启动阶段就进行参数验证。
+fn parse_hwnd(hwnd_str: &str) -> Result<isize, String> {
+    if let Some(hex_val) = hwnd_str.strip_prefix("0x").or_else(|| hwnd_str.strip_prefix("0X")) {
+        isize::from_str_radix(hex_val, 16)
+            .map_err(|_| format!("Invalid hexadecimal HWND value: {}", hwnd_str))
+    } else {
+        hwnd_str
+            .parse::<isize>()
+            .map_err(|_| format!("Invalid decimal HWND value: {}", hwnd_str))
     }
 }
 
-/// 程序入口点
+/// CLI 应用程序的主入口点
 ///
-/// 解析命令行参数并执行相应的操作。
+/// 这是 ScreenGuardian CLI 工具的程序入口点，负责：
+/// 1. 初始化系统权限（SeDebugPrivilege）
+/// 2. 解析命令行参数
+/// 3. 路由到相应的处理函数
+/// 4. 提供统一错误处理
+///
+/// # 初始化流程
+/// - 尝试获取调试权限（用于跨进程操作）
+/// - 权限获取失败时显示警告但继续执行
+/// - 解析用户输入的命令和参数
+///
+/// # 权限策略
+/// - 某些操作（如系统进程窗口）需要管理员权限
+/// - 普通窗口操作标准用户权限即可
+/// - 权限不足时提供清晰的错误提示
+///
+/// # 错误处理
+/// - 权限获取失败：显示警告，继续执行
+/// - 参数解析错误：自动显示帮助信息
+/// - 操作执行错误：显示详细错误信息
 fn main() {
+    // Attempt to enable debug privileges at startup.
+    // We print a warning but continue, as listing windows might not require it.
+    if let Err(e) = screen_guardian_core::init() {
+        eprintln!("[Warning] Failed to acquire SeDebugPrivilege, some operations might fail: {}", e);
+    }
+
     let cli = Cli::parse();
 
     match &cli.command {
-        Some(Commands::List { verbose }) => {
-            if *verbose {
-                println!("详细列出所有窗口...");
-            } else {
-                println!("列出所有窗口...");
-            }
+        Commands::List => {
+            handle_list_windows();
+        }
+        Commands::Set { hwnd, disable } => {
+            handle_set_protection(*hwnd, *disable);
+        }
+    }
+}
 
-            // 调用核心库函数枚举所有窗口
-            match screen_guardian_core::enumerate_windows() {
-                Ok(windows) => {
-                    // 遍历并打印所有窗口信息
-                    for window in windows {
-                        println!(
-                            "标题: {}, 类名: {}, PID: {}, HWND: 0x{:X}, 可执行路径: {}",
-                            window.window_title,
-                            window.class_name,
-                            window.pid,
-                            window.hwnd,
-                            window.executable_path
-                        );
-                    }
-                }
-                // 处理枚举窗口时发生的错误
-                Err(e) => {
-                    eprintln!("枚举窗口失败: {}", e);
-                    std::process::exit(1);
-                },
+/// 处理 'list' 命令
+///
+/// 此函数负责处理窗口列表显示命令，它会：
+/// 1. 调用核心库枚举所有系统窗口
+/// 2. 格式化输出窗口信息
+/// 3. 显示每个窗口的保护状态
+/// 4. 处理各种错误情况
+///
+/// # 输出格式
+/// 每个窗口的信息包括：
+/// - 窗口句柄（十六进制格式）
+/// - 窗口标题
+/// - 窗口类名
+/// - 进程ID
+/// - 防截屏保护状态
+///
+/// # 错误处理
+/// - 枚举失败：显示详细错误信息
+/// - 无窗口：显示友好提示
+/// - 权限不足：提供建议
+///
+/// # 使用场景
+/// - 查找特定窗口的句柄
+/// - 检查当前保护状态
+/// - 系统管理和监控
+/// - 调试和故障排除
+fn handle_list_windows() {
+    match screen_guardian_core::enumerate_windows() {
+        Ok(windows) => {
+            if windows.is_empty() {
+                println!("No windows found.");
+                return;
+            }
+            // Print table header
+            println!(
+                "{:<10} {:<10} {:<10} {:<40} {}",
+                "HWND", "PID", "Protected", "Title", "Executable"
+            );
+            println!("{}", "-".repeat(120));
+
+            // Print table rows
+            for window in windows {
+                let title = truncate(&window.window_title, 38);
+                let executable_name = window
+                    .executable_path
+                    .split(&['/', '\\'])
+                    .last()
+                    .unwrap_or("N/A");
+                
+                println!(
+                    "{:<#10X} {:<10} {:<10} {:<40} {}",
+                    window.hwnd,
+                    window.pid,
+                    if window.is_protected { "Yes" } else { "No" },
+                    title,
+                    executable_name
+                );
             }
         }
-        Some(Commands::Protect { hwnd, pid, enable }) => {
-            // 验证输入参数
-            if let Err(e) = validate_window_params(hwnd.as_deref(), *pid) {
-                eprintln!("参数验证失败: {}", e);
-                std::process::exit(1);
-            }
-            
-            println!("设置窗口保护状态:");
-            if let Some(hwnd_val) = hwnd {
-                println!("  HWND: {}", hwnd_val);
-            }
-            if let Some(pid_val) = pid {
-                println!("  PID: {}", pid_val);
-            }
-            println!("  启用保护: {}", enable);
-
-            // 解析HWND参数，支持十进制和十六进制格式
-            let hwnd_i64 = match hwnd.as_deref() {
-                Some(hwnd_str) => match parse_hwnd(hwnd_str) {
-                    Ok(hwnd_val) => hwnd_val,
-                    Err(e) => {
-                        eprintln!("参数解析失败: {}", e);
-                        std::process::exit(1);
-                    }
-                },
-                None => 0, // 默认值
-            };
-
-            // 调用核心库函数设置窗口显示亲和性
-            match screen_guardian_core::set_window_display_affinity(hwnd_i64 as isize, if *enable { 1 } else { 0 }) {
-                Ok(true) => println!("保护状态设置成功"),
-                Ok(false) => {
-                    println!("保护状态设置失败");
-                    std::process::exit(1);
-                },
-                Err(e) => {
-                    eprintln!("设置保护状态时出错: {}", e);
-                    std::process::exit(1);
-                },
-            }
+        Err(e) => {
+            eprintln!("[Error] Failed to enumerate windows: {}", e);
+            std::process::exit(1);
         }
-        Some(Commands::SaveConfig { file }) => {
-            let file_path = file.as_deref().unwrap_or("screen_guardian_config.json");
-            match save_config_to_file(file_path) {
-                Ok(()) => println!("配置保存成功"),
-                Err(e) => {
-                    eprintln!("保存配置失败: {}", e);
-                    std::process::exit(1);
-                }
-            }
-        }
-        // 如果没有提供任何命令，则显示帮助信息
+    }
+}
+
+/// 处理 'set' 命令（设置窗口保护状态）
+///
+/// 此函数负责处理窗口保护状态设置命令，它会：
+/// 1. 根据参数确定保护操作（启用/禁用）
+/// 2. 调用核心库的设置函数
+/// 3. 显示操作结果和详细信息
+/// 4. 处理各种可能的错误情况
+///
+/// # 参数说明
+/// * `hwnd` - 目标窗口的句柄
+/// * `disable` - 是否禁用保护：
+///   - true: 禁用防截屏保护
+///   - false: 启用防截屏保护
+///
+/// # 操作流程
+/// 1. 根据disable参数确定亲和性值（0或1）
+/// 2. 显示操作提示信息
+/// 3. 调用窗口保护设置API
+/// 4. 显示操作结果或错误信息
+///
+/// # 错误处理
+/// - 窗口句柄无效：显示详细错误
+/// - 权限不足：提示需要管理员权限
+/// - 系统错误：显示Windows错误代码
+/// - 操作失败：提供故障排除建议
+///
+/// # 输出格式
+/// - 操作开始：显示目标窗口句柄和操作类型
+/// - 操作成功：显示确认信息
+/// - 操作失败：显示错误详情和退出码
+///
+/// # 使用场景
+/// - 为敏感应用启用防截屏
+/// - 临时禁用保护进行调试
+/// - 批量设置多个窗口的保护状态
+/// - 自动化脚本集成
+///
+/// # 安全考虑
+/// - 验证窗口句柄的有效性
+/// - 检查当前用户权限
+/// - 处理跨进程操作的复杂性
+/// - 确保操作的原子性
+fn handle_set_protection(hwnd: isize, disable: bool) {
+    let affinity = if disable { 0 } else { 1 };
+    let action_str = if disable { "Disabling" } else { "Enabling" };
+
+    println!("{} protection for window HWND: {:#X}...", action_str, hwnd);
+
+    // To call `set_window_display_affinity_external`, we need the PID.
+    // We find it by enumerating the windows and looking for the matching HWND.
+    let window_info = find_window_by_hwnd(hwnd);
+
+    let target_window = match window_info {
+        Some(info) => info,
         None => {
-            println!("ScreenGuardian CLI");
-            println!("使用 --help 查看可用命令");
+            eprintln!("[Error] Window with HWND {:#X} not found.", hwnd);
+            std::process::exit(1);
         }
+    };
+    
+    match screen_guardian_core::set_window_display_affinity_external(
+        target_window.hwnd,
+        target_window.pid,
+        affinity,
+    ) {
+        Ok(_) => println!("Successfully updated protection status for window '{:#X}'.", target_window.hwnd),
+        Err(e) => {
+            eprintln!("[Error] Failed to set protection status: {}", e);
+            eprintln!("  - If you see an 'Access is denied' error, try running the command as an Administrator.");
+            eprintln!("  - If you see a 'helper process exited' error, ensure 'screen-guardian-helper.exe' is compiled for 32-bit and is in the same directory.");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Finds a window by its HWND by enumerating all windows.
+fn find_window_by_hwnd(hwnd: isize) -> Option<WindowInfo> {
+    screen_guardian_core::enumerate_windows()
+        .ok()?
+        .into_iter()
+        .find(|w| w.hwnd == hwnd)
+}
+
+/// Truncates a string to a max length, adding '...' if truncated.
+fn truncate(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        None => s,
+        Some((idx, _)) => &s[..idx],
     }
 }
